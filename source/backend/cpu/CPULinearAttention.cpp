@@ -509,12 +509,56 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
     _linearAttentionDims(inputs[0], batch, convDim, seqLen);
     const bool loadingFromDisk =
         mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && mMeta->file_name.size() > 0;
+    // PlayTranslate: take the armed snapshot on the first forward after it was
+    // armed, before this forward touches the state. Once per serial: the
+    // decode steps and any later prefill chunk of the same turn see the serial
+    // already taken.
+    if (mMeta != nullptr && mMeta->linear_state_op == KVMeta::LinearStateSnapshot &&
+        mStateCache->mSnapshotSerial != mMeta->linear_snapshot_serial) {
+        mStateCache->mConvSnapshot.clear();
+        mStateCache->mRecurrentSnapshot.clear();
+        if (mStateCache->mConvState.get() != nullptr) {
+            const auto src = mStateCache->mConvState->host<int8_t>();
+            mStateCache->mConvSnapshot.assign(src, src + mStateCache->mConvState->elementSize());
+        }
+        if (mStateCache->mRecurrentState.get() != nullptr) {
+            const auto src = mStateCache->mRecurrentState->host<int8_t>();
+            mStateCache->mRecurrentSnapshot.assign(src, src + mStateCache->mRecurrentState->elementSize());
+        }
+        mStateCache->mSnapshotSerial = mMeta->linear_snapshot_serial;
+    }
+    // PlayTranslate: an erase back to the snapshot's position restores the
+    // snapshot. Keyed on the erase itself (remove > 0, which Llm's sync clears
+    // after this forward), so it happens once per erase however the prompt is
+    // chunked. Any other partial erase, and a snapshot that does not fit the
+    // state it would be copied over, falls to the refusal below: an error,
+    // never a state left as the erased turn made it.
+    const bool snapshotFits =
+        (mStateCache->mConvState.get() == nullptr ||
+         mStateCache->mConvSnapshot.size() == (size_t)mStateCache->mConvState->elementSize()) &&
+        (mStateCache->mRecurrentState.get() == nullptr ||
+         mStateCache->mRecurrentSnapshot.size() == (size_t)mStateCache->mRecurrentState->elementSize());
+    const bool restoreSnapshot =
+        mMeta != nullptr && !loadingFromDisk && mMeta->remove > 0 && mMeta->n_reserve == 0 &&
+        mMeta->previous != mMeta->remove && mMeta->linear_state_op == KVMeta::LinearStateRestore &&
+        mStateCache->mSnapshotSerial == mMeta->linear_snapshot_serial &&
+        mMeta->previous - mMeta->remove == mMeta->linear_snapshot_at && snapshotFits;
     // The recurrent state folds every past token, so it can only continue, reset, or be restored from disk.
     if (mMeta != nullptr && mMeta->remove > 0 && (mMeta->previous != mMeta->remove || mMeta->n_reserve > 0) &&
-        !loadingFromDisk) {
+        !loadingFromDisk && !restoreSnapshot) {
         MNN_ERROR("CPULinearAttention: cannot erase part of the %zu-token history; reset all of it instead\n",
                   mMeta->previous);
         return NOT_SUPPORT;
+    }
+    if (restoreSnapshot) {
+        if (mStateCache->mConvState.get() != nullptr) {
+            ::memcpy(mStateCache->mConvState->host<int8_t>(), mStateCache->mConvSnapshot.data(),
+                     mStateCache->mConvSnapshot.size());
+        }
+        if (mStateCache->mRecurrentState.get() != nullptr) {
+            ::memcpy(mStateCache->mRecurrentState->host<int8_t>(), mStateCache->mRecurrentSnapshot.data(),
+                     mStateCache->mRecurrentSnapshot.size());
+        }
     }
     // Checked here rather than in onResize, which is skipped when shapes are unchanged.
     const bool resetHistory = mMeta == nullptr ? seqLen > 1 : mMeta->previous == mMeta->remove;

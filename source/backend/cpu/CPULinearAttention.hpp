@@ -29,6 +29,12 @@ struct StateCache {
     // would drift past Full Attention layers and cause SIGBUS in hybrid models.
     // Sentinel -1 = not captured.
     int mPrefixLayerIndex = -1;
+    // PlayTranslate: host copies of the two states above at the position of
+    // KVMeta::linear_snapshot_at, and the KVMeta::linear_snapshot_serial they
+    // were taken for (0 = none taken). See KVMeta::linear_state_op.
+    std::vector<int8_t> mConvSnapshot;
+    std::vector<int8_t> mRecurrentSnapshot;
+    unsigned mSnapshotSerial = 0;
 };
 
 class CPULinearAttention : public Execution {

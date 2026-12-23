@@ -180,6 +180,10 @@ public:
     void setKVCacheInfo(size_t add, size_t remove, int* reserve = nullptr, int n_reserve = 0);
     size_t getCurrentHistory() const;
     void eraseHistory(size_t begin, size_t end);
+    // PlayTranslate: snapshot the linear-attention state at the current end
+    // of the history, so that eraseHistory(thatPosition, end) restores it
+    // without replaying the kept tokens. See KVMeta::linear_state_op.
+    void snapshotLinearState();
     bool setPrefixCacheFile(const std::string& filename, int flag = 0);
     virtual void response(const std::vector<int>& input_ids, std::ostream* os = &std::cout, const char* end_with = nullptr, int max_new_tokens = -1);
     void response(const std::string& user_content, std::ostream* os = &std::cout, const char* end_with = nullptr, int max_new_tokens = -1);

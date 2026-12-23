@@ -37,6 +37,27 @@ struct KVMeta {
     float attn_scale = 0.0f; // 0 means use default 1/sqrt(head_dim)
     // Verify block length for this forward; recurrent-state ops must defer their state update
     int spec_block = 0; // 0 means an ordinary prefill/decode
+    // PlayTranslate: a snapshot of the linear-attention (gated delta rule)
+    // state at one history position, for a caller that keeps a prefix (a
+    // system prompt) and erases back to it before every turn. The recurrent
+    // state folds every past token and cannot drop a span, so without this
+    // such an erase replays the kept tokens (Llm::replayKeptHistory): correct,
+    // at the cost of prefilling the prefix again on every turn. With it the
+    // linear layers copy their state at the position once and copy it back on
+    // each erase to that position.
+    //   Snapshot: armed by Llm::snapshotLinearState(); each layer copies its
+    //             state on the next forward, once per linear_snapshot_serial.
+    //   Restore:  set by Llm::eraseHistory() for an erase back to
+    //             linear_snapshot_at through the end of the history; each
+    //             layer copies its state back on the forward that carries the
+    //             erase (remove > 0).
+    //   Noop:     nothing armed (never armed, Llm::reset(), or a replay that
+    //             rebuilt the state and made the snapshot stale).
+    // Any other partial erase keeps upstream's behaviour.
+    enum LinearStateOp { LinearStateNoop = 0, LinearStateSnapshot = 1, LinearStateRestore = 2 };
+    int linear_state_op = LinearStateNoop;
+    size_t linear_snapshot_at = 0;
+    unsigned linear_snapshot_serial = 0;
     int computeReverseSize() const {
         int sum = 0;
         for (int i=0; i<n_reserve; ++i) {

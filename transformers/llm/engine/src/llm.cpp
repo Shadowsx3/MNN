@@ -878,7 +878,20 @@ void Llm::reset() {
     mContext->audio_us = 0;
     mContext->audio_input_s = 0.0f;
     mMeta->remove = mMeta->previous;
+    // PlayTranslate: the whole history goes, and the snapshot with it.
+    mMeta->linear_state_op = KVMeta::LinearStateNoop;
     mCachedPromptText.clear();
+}
+
+// PlayTranslate: arm a snapshot of the linear-attention state at the current
+// end of the history. The layers own the state, so the copy itself happens
+// inside CPULinearAttention on the next forward, before that forward changes
+// anything. A no-op for a model without linear attention: no layer ever looks
+// at it.
+void Llm::snapshotLinearState() {
+    mMeta->linear_state_op = KVMeta::LinearStateSnapshot;
+    mMeta->linear_snapshot_at = mMeta->previous;
+    ++mMeta->linear_snapshot_serial;
 }
 
 void Llm::generate_init(std::ostream* os, const char* end_with) {
@@ -928,13 +941,25 @@ void Llm::eraseHistory(size_t begin, size_t end) {
     if (mMeta->remove != 0) {
         MNN_ERROR("MNN-LLM: erase history hasn't been executed by response, override erase info\n");
     }
-    if (begin > 0 || end < mMeta->previous) {
+    // PlayTranslate: the one partial erase the snapshot covers is back to the
+    // position it was taken at, through the end of the history. It takes the
+    // ordinary positional path below, and the linear layers restore their
+    // state on the forward that carries it. Every other partial erase keeps
+    // upstream's replay.
+    const bool toLinearSnapshot = mMeta->linear_state_op != KVMeta::LinearStateNoop &&
+                                  begin == mMeta->linear_snapshot_at && end == mMeta->previous;
+    if (!toLinearSnapshot && (begin > 0 || end < mMeta->previous)) {
         if (mHasLinearAttention < 0) {
             mHasLinearAttention = modelHasLinearAttention(mConfig->llm_model()) ? 1 : 0;
         }
         if (mHasLinearAttention == 1 && replayKeptHistory(begin, end)) {
+            // The replay rebuilt the state for another history; the snapshot is stale.
+            mMeta->linear_state_op = KVMeta::LinearStateNoop;
             return;
         }
+    }
+    if (toLinearSnapshot) {
+        mMeta->linear_state_op = KVMeta::LinearStateRestore;
     }
     mMeta->remove = mMeta->previous - begin;
     int revertNumber = 0;
